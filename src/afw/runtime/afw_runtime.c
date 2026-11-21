@@ -198,6 +198,10 @@ impl_set_entry(
     if (old_object) {
         afw_object_release(old_object, xctx);
     }
+
+    if (afw_utf8_equal(object_type_id, afw_s__AdaptiveManifest_)) {
+        afw_environment_internal_manifest_changed(xctx);
+    }
 }
 
 
@@ -277,6 +281,11 @@ afw_runtime_remove_object(
                     afw_hash_table_set(ht, object_id->s, object_id->len,
                         NULL, xctx);
                     afw_object_release(object, xctx);
+                    if (afw_utf8_equal(object_type_id,
+                        afw_s__AdaptiveManifest_))
+                    {
+                        afw_environment_internal_manifest_changed(xctx);
+                    }
                     break;
                 }
             }
@@ -711,7 +720,10 @@ afw_runtime_get_object(
         }
     }
 
-    if (!result) {
+    if (!result &&
+        afw_environment_internal_manifest_may_provide('O',
+            object_type_id, object_id, xctx))
+    {
         ctx.object_type_id = object_type_id;
         ctx.object_id = object_id;
         afw_runtime_foreach(afw_s__AdaptiveManifest_,

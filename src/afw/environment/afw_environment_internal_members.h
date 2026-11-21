@@ -394,3 +394,21 @@
      * afw_flag_set_default_flag_ids()
      */
     const afw_pool_t *default_flags_ids_p;
+
+    /*
+     * Manifest index (Eureka AFW patch 0007).
+     *
+     * A registry get or runtime get_object miss used to scan every
+     * _AdaptiveManifest_ object (registers / providesObjects) while
+     * holding environment_lock. The index holds one entry per manifest
+     * "registers" and "providesObjects" string, so a miss that no
+     * manifest can satisfy is one hash lookup. manifest_generation is
+     * bumped whenever an _AdaptiveManifest_ runtime object is set or
+     * removed; the index is rebuilt on the next lookup after a bump.
+     * All four members are only read or written under environment_lock
+     * (or before it exists, during single-threaded environment create).
+     */
+    afw_size_t manifest_generation;
+    afw_size_t manifest_index_generation;
+    const afw_pool_t *manifest_index_p;
+    afw_void_hash_table_t *manifest_index_ht;

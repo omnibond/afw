@@ -784,7 +784,10 @@ afw_environment_get_registry_type_by_id(
             registry_type_id->s,
             registry_type_id->len);
 
-        if (!type && load_extension) {
+        if (!type && load_extension &&
+            afw_environment_internal_manifest_may_provide('R',
+                afw_s_registry_type, registry_type_id, xctx))
+        {
             ctx.type = afw_s_registry_type;
             ctx.key = registry_type_id;
             afw_runtime_foreach(afw_s__AdaptiveManifest_,
@@ -959,6 +962,165 @@ impl_check_manifest_cb(
 
 
 
+/* ---- Manifest index (Eureka AFW patch 0007) ---- */
+
+typedef struct {
+    const afw_pool_t *p;
+    afw_void_hash_table_t *ht;
+} impl_manifest_index_build_t;
+
+
+static void
+impl_manifest_index_add(
+    impl_manifest_index_build_t *build,
+    char kind,
+    const afw_utf8_t *entry,
+    afw_xctx_t *xctx)
+{
+    afw_utf8_octet_t *key;
+
+    key = afw_pool_malloc(build->p, entry->len + 1, xctx);
+    key[0] = kind;
+    memcpy(key + 1, entry->s, entry->len);
+    afw_hash_table_set(build->ht, key, entry->len + 1, (void *)key, xctx);
+}
+
+
+static void
+impl_manifest_index_add_array(
+    impl_manifest_index_build_t *build,
+    char kind,
+    const afw_value_t *value,
+    afw_xctx_t *xctx)
+{
+    const afw_iterator_old_t *iterator;
+    const afw_array_t *list;
+    const afw_value_t *entry;
+
+    if (!value ||
+        (!afw_value_is_array_of_string(value) &&
+        !afw_value_is_array_of_anyURI(value)))
+    {
+        return;
+    }
+    list = ((const afw_value_array_t *)value)->internal;
+    for (iterator = NULL;;) {
+        entry = afw_array_get_next_value(list, &iterator, xctx);
+        if (!entry) {
+            break;
+        }
+        impl_manifest_index_add(build, kind,
+            (const afw_utf8_t *)AFW_VALUE_INTERNAL(entry), xctx);
+    }
+}
+
+
+static afw_boolean_t
+impl_manifest_index_cb(
+    const afw_object_t *object,
+    void *context,
+    afw_xctx_t *xctx)
+{
+    impl_manifest_index_build_t *build = context;
+
+    if (!object) {
+        return false;
+    }
+    impl_manifest_index_add_array(build, 'R',
+        afw_object_get_property(object, afw_v_registers, xctx), xctx);
+    impl_manifest_index_add_array(build, 'O',
+        afw_object_get_property(object, afw_v_providesObjects, xctx), xctx);
+    return false;
+}
+
+
+void
+afw_environment_internal_manifest_changed(afw_xctx_t *xctx)
+{
+    afw_environment_t *env = (afw_environment_t *)xctx->env;
+
+    if (env->environment_lock) {
+        AFW_LOCK_BEGIN(env->environment_lock) {
+            env->manifest_generation++;
+        }
+        AFW_LOCK_END;
+    }
+    else {
+        env->manifest_generation++;
+    }
+}
+
+
+afw_boolean_t
+afw_environment_internal_manifest_may_provide(
+    char kind,
+    const afw_utf8_t *a,
+    const afw_utf8_t *b,
+    afw_xctx_t *xctx)
+{
+    afw_environment_t *env = (afw_environment_t *)xctx->env;
+    impl_manifest_index_build_t build;
+    afw_utf8_octet_t stack_key[256];
+    afw_utf8_octet_t *key;
+    afw_size_t len;
+    afw_boolean_t result;
+
+    /* Before environment_lock exists, behave exactly as before. */
+    if (!env->environment_lock || !a || !b) {
+        return true;
+    }
+
+    /* kind + ("/afw/" for O) + a + "/" + b */
+    len = 1 + (kind == 'O' ? 5 : 0) + a->len + 1 + b->len;
+
+    result = true;
+    AFW_LOCK_BEGIN(env->environment_lock) {
+
+        if (!env->manifest_index_ht ||
+            env->manifest_index_generation != env->manifest_generation)
+        {
+            if (env->manifest_index_p) {
+                afw_pool_release(env->manifest_index_p, xctx);
+                env->manifest_index_p = NULL;
+                env->manifest_index_ht = NULL;
+            }
+            build.p = afw_pool_multithread_create(env->p,
+                env->small_chunk_min, xctx);
+            build.ht = afw_hash_table_create(afw_void_hash_table_t,
+                build.p, xctx);
+            env->manifest_index_generation = env->manifest_generation;
+            afw_runtime_foreach(afw_s__AdaptiveManifest_,
+                &build, impl_manifest_index_cb, build.p, xctx);
+            /* A manifest set during the scan forces another rebuild. */
+            env->manifest_index_p = build.p;
+            env->manifest_index_ht = build.ht;
+        }
+
+        key = (len <= sizeof(stack_key))
+            ? stack_key
+            : afw_pool_malloc(xctx->p, len, xctx);
+        key[0] = kind;
+        len = 1;
+        if (kind == 'O') {
+            memcpy(key + len, "/afw/", 5);
+            len += 5;
+        }
+        memcpy(key + len, a->s, a->len);
+        len += a->len;
+        key[len++] = '/';
+        memcpy(key + len, b->s, b->len);
+        len += b->len;
+
+        result = afw_hash_table_get(env->manifest_index_ht, key, len)
+            != NULL;
+    }
+    AFW_LOCK_END;
+
+    return result;
+}
+
+
+
 /* Check to see if a key exists. */
 AFW_DEFINE(afw_boolean_t)
 afw_environment_registry_key_exists(
@@ -1022,7 +1184,10 @@ afw_environment_registry_get(
          * If no result yet, see if there is an extension manifest that provides
          * it, load the extension.
          */
-        if (!result) {
+        if (!result &&
+            afw_environment_internal_manifest_may_provide('R',
+                type->registry_type_id, key, xctx))
+        {
             ctx.type = type->registry_type_id;
             ctx.key = key;
             afw_runtime_foreach(afw_s__AdaptiveManifest_,

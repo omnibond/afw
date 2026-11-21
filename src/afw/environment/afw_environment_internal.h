@@ -69,6 +69,26 @@ void afw_environment_internal_extension_conf_type_create_cede_p(
     const afw_pool_t *p, afw_xctx_t *xctx);
 
 
+/*
+ * Manifest index (Eureka AFW patch 0007). kind is 'R' for a manifest
+ * "registers" entry (<registry type>/<key>) or 'O' for a
+ * "providesObjects" entry (/afw/<object type>/<object id>).
+ */
+
+/** @brief Note that an _AdaptiveManifest_ runtime object changed. */
+void afw_environment_internal_manifest_changed(afw_xctx_t *xctx);
+
+/**
+ * @brief False when no manifest lists a/b for kind, so a manifest scan
+ *     cannot load anything. True means scan as before.
+ */
+afw_boolean_t afw_environment_internal_manifest_may_provide(
+    char kind,
+    const afw_utf8_t *a,
+    const afw_utf8_t *b,
+    afw_xctx_t *xctx);
+
+
 AFW_END_DECLARES
 
 /** @} */  // end of @addtogroup @addtogroup
