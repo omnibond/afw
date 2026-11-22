@@ -119,6 +119,9 @@ typedef struct afw_command_self_s {
 
     afw_boolean_t terminal_error;
 
+    /* An evaluation threw or a test failed; the exit code is non-zero (#530). */
+    afw_boolean_t had_error;
+
     afw_boolean_t eof;
 
     afw_boolean_t prompt_continuation;

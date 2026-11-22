@@ -477,6 +477,43 @@ impl_get_input(afw_command_self_t *self, afw_xctx_t *xctx)
 }
 
 
+/* True when a test_script result has a test with passed false (#530). */
+static afw_boolean_t
+impl_test_script_failed(const afw_value_t *result, afw_xctx_t *xctx)
+{
+    const afw_array_t *tests;
+    const afw_value_t *test;
+    const afw_value_t *passed;
+    const afw_iterator_old_t *iterator;
+
+    if (!result || !afw_value_is_object(result)) {
+        return true;
+    }
+    tests = afw_object_get_property_as_array_internal(
+        ((const afw_value_object_t *)result)->internal, afw_v_tests, xctx);
+    if (!tests) {
+        return false;
+    }
+    for (iterator = NULL;;) {
+        test = afw_array_get_next_value(tests, &iterator, xctx);
+        if (!test) {
+            break;
+        }
+        if (!afw_value_is_object(test)) {
+            continue;
+        }
+        passed = afw_object_get_property(
+            ((const afw_value_object_t *)test)->internal, afw_v_passed, xctx);
+        if (passed && afw_value_is_boolean(passed) &&
+            !((const afw_value_boolean_t *)passed)->internal)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+
 /*
  * If exit_code is not NULL, the exit_code is returned instead of printing
  * output.
@@ -560,8 +597,19 @@ impl_evaluate(
         if (!self->check_mode) {
             evaluated_value = afw_value_evaluate(value, xctx->p, xctx);
 
+            /* test_script: print the results; any failed test fails (#530). */
+            if (exit_code &&
+                self->compile_option == afw_compile_type_test_script)
+            {
+                impl_print_result_value(self, evaluated_value, xctx);
+                if (impl_test_script_failed(evaluated_value, xctx)) {
+                    *exit_code = EXIT_FAILURE;
+                    self->had_error = true;
+                }
+            }
+
             /* If requested, determine exit code. */
-            if (exit_code) {
+            else if (exit_code) {
                 if (!afw_value_is_null(evaluated_value)) {
                     if (!afw_value_is_integer(evaluated_value) ||
                         ((const afw_value_integer_t *)evaluated_value)
@@ -595,6 +643,11 @@ impl_evaluate(
     AFW_CATCH_UNHANDLED{
         impl_print_error(self, AFW_ERROR_THROWN, xctx);
         error_occurred = true;
+        /* A compile error or uncaught throw is a failure (#530). */
+        self->had_error = true;
+        if (exit_code) {
+            *exit_code = EXIT_FAILURE;
+        }
     }
 
     AFW_FINALLY{
@@ -1066,8 +1119,8 @@ main(int argc, const char * const *argv) {
                 impl_evaluate(self, NULL, &rv);
             }
             else {
-                impl_evaluate(self, NULL, NULL);
-                rv = 0;
+                /* Non-zero when a test fails or errors (#530). */
+                impl_evaluate(self, NULL, &rv);
             }
         }
 
@@ -1121,6 +1174,17 @@ main(int argc, const char * const *argv) {
         /* If [IN] specified and file open, close it. */
         if (self && self->fd_input && self->in_z) {
             fclose(self->fd_input);
+        }
+
+        /*
+         * -x, a script or test_script file, or piped input that hit a
+         * compile error or uncaught throw exits non-zero (#530).
+         * Interactive and local (-l) modes keep their exit code.
+         */
+        if (self && self->had_error && rv == 0 &&
+            !self->interactive_mode && !self->local_mode_z)
+        {
+            rv = EXIT_FAILURE;
         }
 
         /* Release enviornment. */
