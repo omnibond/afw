@@ -14,6 +14,11 @@
 #include "afw_internal.h"
 #include <errno.h>
 #include <stdio.h>
+#include <string.h>
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <time.h>
+#endif
 
 
 
@@ -1324,23 +1329,42 @@ int impl_octet_get_cb(afw_utf8_octet_t *octet, void *data, afw_xctx_t *xctx)
  *
  *   syntax - file contents could not be compiled
  */
+static const afw_value_t *
+impl_compile_from_file_evaluated(
+    afw_function_execute_t *x,
+    const afw_value_string_t *file_value,
+    const afw_value_string_t *compile_type_value);
+
 const afw_value_t *
 afw_function_execute_compile_from_file(
     afw_function_execute_t *x)
 {
+    const afw_value_string_t *file_value;
+    const afw_value_string_t *compile_type_value;
+
+    AFW_FUNCTION_EVALUATE_REQUIRED_DATA_TYPE_PARAMETER(file_value, 1, string);
+    AFW_FUNCTION_EVALUATE_DATA_TYPE_PARAMETER(compile_type_value, 2, string);
+
+    return impl_compile_from_file_evaluated(x, file_value,
+        compile_type_value);
+}
+
+
+/* compile_from_file after its parameters are evaluated. */
+static const afw_value_t *
+impl_compile_from_file_evaluated(
+    afw_function_execute_t *x,
+    const afw_value_string_t *file_value,
+    const afw_value_string_t *compile_type_value)
+{
     afw_xctx_t *xctx = x->xctx;
     const afw_pool_t *p = x->p;
     const afw_value_t *result = NULL;
-    const afw_value_string_t *file_value;
-    const afw_value_string_t *compile_type_value;
     afw_compile_type_t compile_type = afw_compile_type_script;
     const afw_utf8_t *file;
     const afw_utf8_t *compile_type_string;
     afw_include_self_t *self;
     const afw_utf8_t *resolved_path;
-
-    AFW_FUNCTION_EVALUATE_REQUIRED_DATA_TYPE_PARAMETER(file_value, 1, string);
-    AFW_FUNCTION_EVALUATE_DATA_TYPE_PARAMETER(compile_type_value, 2, string);
 
     self = afw_xctx_calloc_type(afw_include_self_t, xctx);    
 
@@ -1400,6 +1424,301 @@ afw_function_execute_compile_from_file(
 }
 
 
+#if !defined(_WIN32)
+
+/*
+ * eval_from_file compile cache (Eureka AFW patch 0008).
+ *
+ * eval_from_file used to read and compile the file on every call. Model
+ * hooks that call eval_from_file (Eureka's eureka_secret.as on every
+ * secret field) spent ~18 ms per call compiling the same 440 lines.
+ *
+ * A script or template compile is kept per (compile type, resolved
+ * path) in its own multithreaded pool and is evaluated directly; each
+ * evaluation still creates fresh objects, exactly like evaluating a
+ * compiled model hook. The file is stat()ed on every call, and a change
+ * in dev, inode, size, mtime or ctime compiles it again, so an edit or
+ * an atomic replace is seen on the next call. json and relaxed_json
+ * results are values, not compiled units, so they are not cached. A
+ * compile error is not cached.
+ *
+ * Secret-bearing files are never cached, so their compiled contents
+ * (keys, salts) live only in the request pool, as before:
+ *   - a file whose base name contains "secret" or "key" (any case), e.g.
+ *     eureka_secret.as and keys.as;
+ *   - a file that is not readable by others (no S_IROTH), e.g. a root
+ *     0600 key file;
+ *   - a file with the marker "afw:no-compile-cache" in its first 4 KiB
+ *     (put it in a comment). A replaced unit's pool is kept until the
+ * process ends because another thread may still be evaluating it.
+ */
+typedef struct {
+    const afw_value_t *compiled;
+    const afw_pool_t *p;
+    dev_t dev;
+    ino_t ino;
+    off_t size;
+    time_t mtime_sec;
+    long mtime_nsec;
+    time_t ctime_sec;
+    long ctime_nsec;
+} impl_compile_file_cache_entry_t;
+
+
+#define IMPL_NO_COMPILE_CACHE_MARKER "afw:no-compile-cache"
+#define IMPL_NO_COMPILE_CACHE_PEEK 4096
+
+
+/* True if s contains word (lower case ASCII), ignoring case. */
+static afw_boolean_t
+impl_compile_file_cache_has_word(const char *s, const char *word)
+{
+    const char *c;
+    afw_size_t i;
+
+    for (c = s; *c; c++) {
+        for (i = 0; word[i]; i++) {
+            char ch = c[i];
+            if (ch >= 'A' && ch <= 'Z') {
+                ch = (char)(ch - 'A' + 'a');
+            }
+            if (ch != word[i]) {
+                break;
+            }
+        }
+        if (!word[i]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+
+/* True if the file's base name contains "secret" or "key" (any case). */
+static afw_boolean_t
+impl_compile_file_cache_secret_name(const char *file_z)
+{
+    const char *base;
+
+    base = strrchr(file_z, '/');
+    base = base ? base + 1 : file_z;
+    return impl_compile_file_cache_has_word(base, "secret") ||
+        impl_compile_file_cache_has_word(base, "key");
+}
+
+
+/*
+ * True if the opt-out marker is in the first IMPL_NO_COMPILE_CACHE_PEEK
+ * bytes of f. f is rewound to the start either way.
+ */
+static afw_boolean_t
+impl_compile_file_cache_marked(FILE *f)
+{
+    char buf[IMPL_NO_COMPILE_CACHE_PEEK + 1];
+    size_t n;
+    const char *at;
+    afw_size_t mlen = sizeof(IMPL_NO_COMPILE_CACHE_MARKER) - 1;
+
+    n = fread(buf, 1, IMPL_NO_COMPILE_CACHE_PEEK, f);
+    rewind(f);
+    if (n < mlen) {
+        return false;
+    }
+    for (at = buf; at + mlen <= buf + n; at++) {
+        if (*at == 'a' && memcmp(at, IMPL_NO_COMPILE_CACHE_MARKER, mlen) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+
+/*
+ * A file changed in the last couple of seconds is not cached: a second
+ * write in the same timestamp tick could leave size and mtime the same.
+ * It takes the uncached path (compiled into xctx->p, as before) until
+ * it has been quiet for a while.
+ */
+static afw_boolean_t
+impl_compile_file_cache_racy(const struct stat *st)
+{
+    time_t now = time(NULL);
+
+    return st->st_mtim.tv_sec + 2 >= now;
+}
+
+
+static afw_boolean_t
+impl_compile_file_cache_matches(
+    const impl_compile_file_cache_entry_t *entry,
+    const struct stat *st)
+{
+    return entry &&
+        entry->dev == st->st_dev &&
+        entry->ino == st->st_ino &&
+        entry->size == st->st_size &&
+        entry->mtime_sec == st->st_mtim.tv_sec &&
+        entry->mtime_nsec == st->st_mtim.tv_nsec &&
+        entry->ctime_sec == st->st_ctim.tv_sec &&
+        entry->ctime_nsec == st->st_ctim.tv_nsec;
+}
+
+
+static void
+impl_compile_file_cache_set_stat(
+    impl_compile_file_cache_entry_t *entry,
+    const struct stat *st)
+{
+    entry->dev = st->st_dev;
+    entry->ino = st->st_ino;
+    entry->size = st->st_size;
+    entry->mtime_sec = st->st_mtim.tv_sec;
+    entry->mtime_nsec = st->st_mtim.tv_nsec;
+    entry->ctime_sec = st->st_ctim.tv_sec;
+    entry->ctime_nsec = st->st_ctim.tv_nsec;
+}
+
+
+/*
+ * Cached compiled unit for file_z, or NULL to use the uncached path
+ * (no cache, not a script/template, or the file cannot be stat()ed;
+ * the uncached path then reports the error as before).
+ */
+static const afw_value_t *
+impl_compile_file_cached(
+    const afw_utf8_t *file,
+    const char *file_z,
+    afw_compile_type_t compile_type,
+    afw_xctx_t *xctx)
+{
+    afw_environment_t *env = (afw_environment_t *)xctx->env;
+    impl_compile_file_cache_entry_t *entry;
+    impl_compile_file_cache_entry_t *existing;
+    afw_include_self_t self;
+    struct stat st;
+    afw_size_t path_len;
+    afw_size_t key_len;
+    afw_utf8_octet_t *key;
+    const afw_pool_t *p;
+    const afw_value_t *compiled;
+
+    if (!env->compile_file_cache_lock || !env->compile_file_cache_ht ||
+        (compile_type != afw_compile_type_script &&
+        compile_type != afw_compile_type_template))
+    {
+        return NULL;
+    }
+    /* Secret-bearing files stay request-scoped (never cached). */
+    if (impl_compile_file_cache_secret_name(file_z)) {
+        return NULL;
+    }
+    if (stat(file_z, &st) != 0 || !S_ISREG(st.st_mode) ||
+        !(st.st_mode & S_IROTH) ||
+        impl_compile_file_cache_racy(&st))
+    {
+        return NULL;
+    }
+
+    path_len = strlen(file_z);
+    key_len = path_len + 1;
+    key = afw_pool_malloc(xctx->p, key_len, xctx);
+    key[0] = (afw_utf8_octet_t)compile_type;
+    memcpy(key + 1, file_z, path_len);
+
+    entry = NULL;
+    {
+        AFW_LOCK_BEGIN(env->compile_file_cache_lock) {
+            entry = afw_hash_table_get(env->compile_file_cache_ht,
+                key, key_len);
+        }
+        AFW_LOCK_END;
+    }
+    if (impl_compile_file_cache_matches(entry, &st)) {
+        return entry->compiled;
+    }
+
+    /* Compile outside the lock (the file may eval_from_file another). */
+    p = afw_pool_multithread_create_as_managed_p(env->p,
+        env->small_chunk_min, xctx);
+    self.file_z = file_z;
+    self.f = fopen(file_z, "rb");
+    if (!self.f) {
+        afw_pool_release(p, xctx);
+        return NULL;
+    }
+    if (impl_compile_file_cache_marked(self.f)) {
+        /* Opted out: use the uncached path (request pool), as before. */
+        fclose(self.f);
+        afw_pool_release(p, xctx);
+        return NULL;
+    }
+    compiled = NULL;
+    AFW_TRY {
+        /* Identity of what is actually read. */
+        if (fstat(fileno(self.f), &st) != 0) {
+            AFW_THROW_ERROR_FZ(general, xctx,
+                "Failed to stat file '%s'.", file_z);
+        }
+        compiled = afw_compile_to_value_with_callback(NULL,
+            impl_octet_get_cb, &self, file, compile_type,
+            afw_compile_residual_check_to_full,
+            NULL, p, xctx);
+    }
+    AFW_CATCH_UNHANDLED {
+        fclose(self.f);
+        self.f = NULL;
+        afw_pool_release(p, xctx);
+        AFW_ERROR_RETHROW;
+    }
+    AFW_ENDTRY;
+    if (self.f) {
+        fclose(self.f);
+    }
+    if (!compiled || impl_compile_file_cache_racy(&st)) {
+        /* Changed while compiling: use the uncached path this time. */
+        afw_pool_release(p, xctx);
+        return NULL;
+    }
+
+    entry = afw_pool_calloc_type(p, impl_compile_file_cache_entry_t, xctx);
+    entry->compiled = compiled;
+    entry->p = p;
+    impl_compile_file_cache_set_stat(entry, &st);
+    {
+        afw_utf8_octet_t *stored_key = afw_pool_malloc(p, key_len, xctx);
+        memcpy(stored_key, key, key_len);
+        key = stored_key;
+    }
+
+    existing = NULL;
+    {
+        AFW_LOCK_BEGIN(env->compile_file_cache_lock) {
+            existing = afw_hash_table_get(env->compile_file_cache_ht,
+                key, key_len);
+            if (impl_compile_file_cache_matches(existing, &st)) {
+                /* Another thread cached the same file first. */
+                entry = NULL;
+            }
+            else {
+                /* Replaced entry pool is kept; it may still be in use. */
+                afw_hash_table_set(env->compile_file_cache_ht,
+                    key, key_len, entry, xctx);
+            }
+        }
+        AFW_LOCK_END;
+    }
+
+    if (!entry) {
+        /* Nobody else has seen this unit. */
+        afw_pool_release(p, xctx);
+        return existing->compiled;
+    }
+    return entry->compiled;
+}
+
+#endif
+
+
 
 /*
  * Adaptive function: eval_from_file
@@ -1446,8 +1765,50 @@ afw_function_execute_eval_from_file(
     afw_function_execute_t *x)
 {
     const afw_value_t *result;
+#if !defined(_WIN32)
+    const afw_value_string_t *file_value;
+    const afw_value_string_t *compile_type_value;
+    afw_compile_type_t compile_type;
+    const afw_utf8_t *resolved_path;
+    const char *file_z;
 
+    /*
+     * Cached compile (Eureka AFW patch 0008). Parameter checks, path
+     * resolution and errors stay on the uncached path below.
+     */
+    AFW_FUNCTION_EVALUATE_REQUIRED_DATA_TYPE_PARAMETER(file_value, 1, string);
+    AFW_FUNCTION_EVALUATE_DATA_TYPE_PARAMETER(compile_type_value, 2, string);
+    compile_type = afw_compile_type_script;
+    if (compile_type_value) {
+        if (afw_utf8_compare(&compile_type_value->internal,
+            afw_s_template) == 0)
+        {
+            compile_type = afw_compile_type_template;
+        }
+        else if (afw_utf8_compare(&compile_type_value->internal,
+            afw_s_script) != 0)
+        {
+            compile_type = afw_compile_type_json; /* not cached */
+        }
+    }
+    if (compile_type != afw_compile_type_json) {
+        resolved_path = afw_file_path_resolve_rootFilePaths(
+            &file_value->internal, x->p, x->xctx);
+        file_z = afw_utf8_to_utf8_z(resolved_path, x->p, x->xctx);
+        result = impl_compile_file_cached(&file_value->internal, file_z,
+            compile_type, x->xctx);
+        if (result) {
+            return afw_value_evaluate(result, x->p, x->xctx);
+        }
+    }
+
+    /* Uncached: same as compile_from_file, parameters evaluated once. */
+    result = impl_compile_from_file_evaluated(x, file_value,
+        compile_type_value);
+    return afw_value_evaluate(result, x->p, x->xctx);
+#else
     /* This is the same as compile except it also calls evalaute. */
     result = afw_function_execute_compile_from_file(x);
     return afw_value_evaluate(result, x->p, x->xctx);
+#endif
 }

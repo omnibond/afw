@@ -412,3 +412,13 @@
     afw_size_t manifest_index_generation;
     const afw_pool_t *manifest_index_p;
     afw_void_hash_table_t *manifest_index_ht;
+
+    /*
+     * eval_from_file compile cache (Eureka AFW patch 0008). Key is the
+     * compile type octet plus the resolved host path. Entries are
+     * checked against the file's dev/ino/size/mtime/ctime on every call.
+     * Only hash lookups and inserts hold compile_file_cache_lock (not
+     * recursive); compiles run outside it.
+     */
+    const afw_lock_t *compile_file_cache_lock;
+    afw_void_hash_table_t *compile_file_cache_ht;

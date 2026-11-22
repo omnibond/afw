@@ -45,6 +45,15 @@ static const afw_utf8_t impl_s_lock_service_description =
     AFW_UTF8_LITERAL(
         "Service registry pointer and service reference count.");
 
+static const afw_utf8_t impl_s_lock_compile_file_cache =
+    AFW_UTF8_LITERAL("compile_file_cache");
+static const afw_utf8_t impl_s_lock_compile_file_cache_brief =
+    AFW_UTF8_LITERAL("eval_from_file compile cache");
+static const afw_utf8_t impl_s_lock_compile_file_cache_description =
+    AFW_UTF8_LITERAL(
+        "Hash of compiled eval_from_file units keyed by compile type and "
+        "resolved path. Held only for lookup and insert.");
+
 static afw_boolean_t
 impl_check_manifest_cb(
     const afw_object_t *object,
@@ -624,6 +633,16 @@ afw_environment_create(
             afw_s_a_lock_environment_brief,
             afw_s_a_lock_environment_description,
             true, xctx);
+
+    /* eval_from_file compile cache (Eureka AFW patch 0008). */
+    env->compile_file_cache_ht = afw_hash_table_create(
+        afw_void_hash_table_t, env->p, xctx);
+    env->compile_file_cache_lock =
+        afw_lock_create_and_register(
+            &impl_s_lock_compile_file_cache,
+            &impl_s_lock_compile_file_cache_brief,
+            &impl_s_lock_compile_file_cache_description,
+            false, xctx);
 
     /* Service registry and reference counts. Not recursive. */
     env->service_lock =
