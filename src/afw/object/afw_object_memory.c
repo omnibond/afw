@@ -1206,6 +1206,27 @@ impl_afw_object_setter_set_immutable (
 
 
 /*
+ * Managed copy of a compile-literal value (string, integer, double), or
+ * NULL if value is not a compile literal. Caller owns the result.
+ */
+static const afw_value_t *
+impl_isolate_compile_literal(
+    const afw_value_t *value,
+    const afw_pool_t *p,
+    afw_xctx_t *xctx)
+{
+    if (!value || (
+        value->inf != &afw_value_compile_literal_string_inf &&
+        value->inf != &afw_value_compile_literal_integer_inf &&
+        value->inf != &afw_value_compile_literal_double_inf))
+    {
+        return NULL;
+    }
+    return afw_value_clone_managed(value, p, xctx);
+}
+
+
+/*
  * Implementation of method set_property of interface afw_object_setter.
  */
 void
@@ -1219,6 +1240,7 @@ impl_afw_object_setter_set_property(
     afw_object_internal_memory_object_t *memory_object_self =
         (afw_object_internal_memory_object_t *)self->object;
     afw_object_internal_name_value_entry_t *e;
+    const afw_value_t *isolated_value;
 
     do { if (memory_object_self->immutable) { AFW_OBJECT_ERROR_OBJECT_IMMUTABLE; } } while (0);
 
@@ -1234,8 +1256,12 @@ impl_afw_object_setter_set_property(
          * objects still store the pointer (adapter/runtime/snapshots).
          */
         if (memory_object_self->wrapped) {
-            afw_value_slot_store(&e->value, value,
+            isolated_value = impl_isolate_compile_literal(value,
                 self->object->p, xctx);
+            afw_value_slot_store(&e->value,
+                isolated_value ? isolated_value : value,
+                self->object->p, xctx);
+            afw_value_release(isolated_value, xctx);
         }
         else {
             e->value = value;
@@ -1266,8 +1292,19 @@ impl_afw_object_setter_set_property(
     }
     e->name = property_name;
     if (memory_object_self->wrapped) {
-        afw_value_slot_store(&e->value, value,
+        /*
+         * Look-through faces (script-mutable object literals) outlive
+         * the compiled unit too: a {kind: "disk"} literal pushed into a
+         * caller's list is released at request end, after the unit pool
+         * is gone. slot_store keeps compile literals by pointer, so
+         * isolate them here as the managed setter does.
+         */
+        isolated_value = impl_isolate_compile_literal(value,
             self->object->p, xctx);
+        afw_value_slot_store(&e->value,
+            isolated_value ? isolated_value : value,
+            self->object->p, xctx);
+        afw_value_release(isolated_value, xctx);
     }
     else {
         e->value = value;
@@ -1334,6 +1371,8 @@ impl_afw_object_managed_get_reference(
 }
 
 
+
+
 void
 impl_afw_object_managed_setter_set_property(
     const afw_object_setter_t *self,
@@ -1344,6 +1383,8 @@ impl_afw_object_managed_setter_set_property(
     afw_object_internal_memory_object_t *memory_object_self =
         (afw_object_internal_memory_object_t *)self->object;
     afw_object_internal_name_value_entry_t *e;
+    const afw_value_t *isolated_name;
+    const afw_value_t *isolated_value;
 
     do { if (memory_object_self->immutable) { AFW_OBJECT_ERROR_OBJECT_IMMUTABLE; } } while (0);
 
@@ -1352,10 +1393,23 @@ impl_afw_object_managed_setter_set_property(
         value = afw_value_undefined;
     }
 
+    /*
+     * Compile-literal values live in the compiled unit's pool and are
+     * stored as-is by get_assignable/slot_store. A managed object can
+     * outlive the unit (eval<script> returns it, then last-releases
+     * the unit), so isolate them as managed in this object's pool.
+     */
+    isolated_value = impl_isolate_compile_literal(value,
+        self->object->p, xctx);
+    if (isolated_value) {
+        value = isolated_value;
+    }
+
     e = impl_find_entry(memory_object_self, property_name, xctx);
     if (e) {
         afw_value_slot_store(&e->value, value,
             self->object->p, xctx);
+        afw_value_release(isolated_value, xctx);
         return;
     }
     e = afw_pool_calloc_type(self->object->p,
@@ -1364,9 +1418,13 @@ impl_afw_object_managed_setter_set_property(
         property_name = afw_v_a_empty_string;
     }
     /* New entry: name is isolated once. Replace never changes the name. */
-    e->name = afw_value_get_assignable(property_name,
+    isolated_name = impl_isolate_compile_literal(property_name,
         self->object->p, xctx);
+    e->name = (isolated_name)
+        ? isolated_name /* Owned; released with the entry. */
+        : afw_value_get_assignable(property_name, self->object->p, xctx);
     afw_value_slot_store(&e->value, value, self->object->p, xctx);
+    afw_value_release(isolated_value, xctx);
     impl_link_new(memory_object_self, e, xctx);
 }
 

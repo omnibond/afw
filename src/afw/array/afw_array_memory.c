@@ -1186,6 +1186,35 @@ impl_afw_array_managed_get_reference(
 }
 
 
+/*
+ * slot_store for managed arrays. Compile-literal scalars live in the
+ * compiled unit's pool and slot_store keeps them as-is; a managed array
+ * can outlive the unit (eval<script> result clone), so store a managed
+ * copy in the array's pool instead.
+ */
+static void
+impl_managed_slot_store(
+    const afw_value_t **slot,
+    const afw_value_t *value,
+    const afw_pool_t *p,
+    afw_xctx_t *xctx)
+{
+    const afw_value_t *isolated;
+
+    isolated = NULL;
+    if (value && (
+        value->inf == &afw_value_compile_literal_string_inf ||
+        value->inf == &afw_value_compile_literal_integer_inf ||
+        value->inf == &afw_value_compile_literal_double_inf))
+    {
+        isolated = afw_value_clone_managed(value, p, xctx);
+        value = isolated;
+    }
+    afw_value_slot_store(slot, value, p, xctx);
+    afw_value_release(isolated, xctx);
+}
+
+
 void
 impl_afw_array_managed_setter_push_value(
     const afw_array_setter_t *self,
@@ -1200,7 +1229,7 @@ impl_afw_array_managed_setter_push_value(
     was_empty = (array_self->values->count == 0);
     impl_note_value_data_type(array_self, value, was_empty, xctx);
     slot = impl_new_slot(array_self, array_self->values->count, xctx);
-    afw_value_slot_store(slot, value, array_self->pub.p, xctx);
+    impl_managed_slot_store(slot, value, array_self->pub.p, xctx);
 }
 
 
@@ -1222,7 +1251,7 @@ impl_afw_array_managed_setter_insert_value(
     at = impl_resolve_insert_index(index,
         array_self->values->count, xctx);
     slot = impl_new_slot(array_self, at, xctx);
-    afw_value_slot_store(slot, value, array_self->pub.p, xctx);
+    impl_managed_slot_store(slot, value, array_self->pub.p, xctx);
 }
 
 
@@ -1252,7 +1281,7 @@ impl_afw_array_managed_setter_set_value(
     if (!slot) {
         AFW_THROW_ERROR_Z(general, "Index out of bounds", xctx);
     }
-    afw_value_slot_store(slot, value, array_self->pub.p, xctx);
+    impl_managed_slot_store(slot, value, array_self->pub.p, xctx);
 }
 
 

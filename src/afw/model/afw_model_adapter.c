@@ -1471,6 +1471,265 @@ afw_model_internal_complete_ctx_default_add_object(
 
 
 
+
+/*
+ * The journal request is recorded before onSetProperty runs, so a secret
+ * is still clear text there. Copy the post-hook value under the same
+ * property name. A custom save that produced no mapped value is blanked.
+ * Listeners match the name, which stays.
+ */
+static const afw_model_property_type_t *
+impl_journal_onset_property(
+    const afw_model_object_type_t *model_object_type,
+    const afw_utf8_t *name,
+    afw_xctx_t *xctx)
+{
+    const afw_model_property_type_t *pt;
+    const afw_utf8_t *mapped_property_name;
+
+    if (!model_object_type || !model_object_type->property_type || !name) {
+        return NULL;
+    }
+    impl_get_property_type_by_property_name(&pt, &mapped_property_name,
+        model_object_type, name, xctx);
+    /* The mapped name is only an out-parameter of the lookup. */
+    (void)mapped_property_name;
+    if (!pt || !pt->onSetProperty) {
+        return NULL;
+    }
+    return pt;
+}
+
+
+static afw_boolean_t
+impl_journal_name_has_onset(
+    const afw_model_object_type_t *model_object_type,
+    const afw_value_t *name_value,
+    afw_xctx_t *xctx)
+{
+    const afw_array_t *names;
+    const afw_value_t *one;
+    const afw_iterator_old_t *iterator;
+    const afw_utf8_t *name;
+
+    if (!name_value) {
+        return false;
+    }
+    if (afw_value_is_string(name_value)) {
+        name = &((const afw_value_string_t *)name_value)->internal;
+        return impl_journal_onset_property(model_object_type, name, xctx) != NULL;
+    }
+    if (!afw_value_is_array(name_value)) {
+        return false;
+    }
+    names = ((const afw_value_array_t *)name_value)->internal;
+    if (!names) {
+        return false;
+    }
+    for (iterator = NULL;;) {
+        one = afw_array_get_next_value(names, &iterator, xctx);
+        if (!one) {
+            break;
+        }
+        if (!afw_value_is_string(one)) {
+            continue;
+        }
+        name = &((const afw_value_string_t *)one)->internal;
+        if (impl_journal_onset_property(model_object_type, name, xctx)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+
+static const afw_value_t *
+impl_journal_mapped_entry_value(
+    const afw_array_t *mapped_entries,
+    afw_size_t index,
+    afw_xctx_t *xctx)
+{
+    const afw_value_t *tuple_value;
+    const afw_array_t *tuple;
+
+    if (!mapped_entries ||
+        index >= afw_array_get_count(mapped_entries, xctx))
+    {
+        return NULL;
+    }
+    tuple_value = afw_array_get_entry_value(mapped_entries,
+        (afw_integer_t)index, xctx);
+    if (!tuple_value || !afw_value_is_array(tuple_value)) {
+        return NULL;
+    }
+    tuple = ((const afw_value_array_t *)tuple_value)->internal;
+    if (!tuple || afw_array_get_count(tuple, xctx) < 3) {
+        return NULL;
+    }
+    return afw_array_get_entry_value(tuple, 2, xctx);
+}
+
+
+static void
+impl_journal_rewrite_object(
+    const afw_object_t *request,
+    const afw_model_object_type_t *model_object_type,
+    const afw_object_t *mapped_object,
+    afw_xctx_t *xctx)
+{
+    const afw_object_t *original;
+    const afw_object_t *copy;
+    const afw_iterator_old_t *iterator;
+    const afw_value_t *property_name;
+    const afw_value_t *value;
+    const afw_value_t *post;
+    const afw_utf8_t *name;
+    const afw_model_property_type_t *pt;
+    afw_boolean_t changed;
+
+    original = afw_object_get_property_as_object_internal(
+        request, afw_v_object, xctx);
+    if (!original) {
+        return;
+    }
+    copy = NULL;
+    changed = false;
+    for (iterator = NULL;;) {
+        property_name = NULL;
+        value = afw_object_get_next_property(original, &iterator,
+            &property_name, xctx);
+        if (!value) {
+            break;
+        }
+        name = (property_name)
+            ? afw_object_string_property_name_internal(property_name, xctx)
+            : NULL;
+        pt = impl_journal_onset_property(model_object_type, name, xctx);
+        if (!pt) {
+            continue;
+        }
+        if (!copy) {
+            copy = afw_object_create_clone(original, request->p, xctx);
+        }
+        post = NULL;
+        if (mapped_object) {
+            if (pt == model_object_type->property_type_other) {
+                post = afw_object_get_property(mapped_object,
+                    property_name, xctx);
+            }
+            else {
+                post = afw_object_get_property(mapped_object,
+                    &pt->mapped_property_name.pub, xctx);
+            }
+        }
+        if (!post) {
+            post = afw_v_a_empty_string;
+        }
+        afw_object_set_property(copy, property_name, post, xctx);
+        changed = true;
+    }
+    if (changed) {
+        afw_object_set_property_as_object_internal(request,
+            afw_v_object, copy, xctx);
+    }
+}
+
+
+static void
+impl_journal_rewrite_entries(
+    const afw_object_t *request,
+    const afw_model_object_type_t *model_object_type,
+    const afw_array_t *mapped_entries,
+    afw_xctx_t *xctx)
+{
+    const afw_array_t *entries;
+    const afw_array_t *fresh;
+    const afw_array_t *tuple;
+    const afw_array_t *tuple_copy;
+    const afw_value_t *tuple_value;
+    const afw_value_t *name_value;
+    const afw_value_t *post;
+    afw_size_t i;
+    afw_size_t n;
+    afw_boolean_t changed;
+
+    entries = afw_object_get_property_as_array_internal(
+        request, afw_v_entries, xctx);
+    if (!entries) {
+        return;
+    }
+    n = afw_array_get_count(entries, xctx);
+    fresh = NULL;
+    changed = false;
+    for (i = 0; i < n; i++) {
+        tuple_value = afw_array_get_entry_value(entries,
+            (afw_integer_t)i, xctx);
+        if (!tuple_value || !afw_value_is_array(tuple_value)) {
+            continue;
+        }
+        tuple = ((const afw_value_array_t *)tuple_value)->internal;
+        if (!tuple || afw_array_get_count(tuple, xctx) < 3) {
+            continue;
+        }
+        name_value = afw_array_get_entry_value(tuple, 1, xctx);
+        if (!impl_journal_name_has_onset(model_object_type, name_value, xctx)) {
+            continue;
+        }
+        post = NULL;
+        /* A dotted name has no single post-hook value. Blank it. */
+        if (mapped_entries && afw_value_is_string(name_value)) {
+            post = impl_journal_mapped_entry_value(mapped_entries, i, xctx);
+        }
+        if (!post) {
+            post = afw_v_a_empty_string;
+        }
+        if (!fresh) {
+            fresh = afw_array_create_or_clone(entries, NULL, false,
+                request->p, xctx);
+        }
+        tuple_copy = afw_array_create_or_clone(tuple, NULL, false,
+            request->p, xctx);
+        afw_array_set_value(tuple_copy, 2, post, xctx);
+        afw_array_set_value(fresh, (afw_integer_t)i,
+            afw_value_create_unmanaged_array(tuple_copy, request->p, xctx),
+            xctx);
+        changed = true;
+    }
+    if (changed) {
+        afw_object_set_property_as_array_internal(request,
+            afw_v_entries, fresh, xctx);
+    }
+}
+
+
+static void
+impl_journal_copy_onset_values(
+    const afw_adapter_impl_request_t *impl_request,
+    const afw_model_object_type_t *model_object_type,
+    const afw_object_t *mapped_object,
+    const afw_array_t *mapped_entries,
+    afw_xctx_t *xctx)
+{
+    const afw_object_t *request;
+
+    if (!impl_request) {
+        return;
+    }
+    request = impl_request->request;
+    if (!request || !model_object_type) {
+        return;
+    }
+    if (afw_object_has_property(request, afw_v_object, xctx)) {
+        impl_journal_rewrite_object(request, model_object_type,
+            mapped_object, xctx);
+    }
+    if (afw_object_has_property(request, afw_v_entries, xctx)) {
+        impl_journal_rewrite_entries(request, model_object_type,
+            mapped_entries, xctx);
+    }
+}
+
+
 /*
  * Implementation of method add_object for interface afw_adapter_session.
  */
@@ -1548,6 +1807,9 @@ impl_afw_adapter_session_add_object(
                     adapter_type_specific,
                     xctx);
             }
+
+            impl_journal_copy_onset_values(impl_request,
+                ctx->model_object_type, ctx->mapped_object, NULL, xctx);
 
         }
 
@@ -1726,7 +1988,8 @@ impl_afw_adapter_session_modify_object(
                     xctx);
             }
 
-            /** @fixme Deal with results in journal entry. */
+            impl_journal_copy_onset_values(impl_request,
+                ctx->model_object_type, NULL, ctx->mapped_entries, xctx);
         }
 
         /* Always restore top for qualifier stack to entry value. */
@@ -1820,8 +2083,9 @@ impl_afw_adapter_session_replace_object(
                     journal_entry, adapter_type_specific,
                     xctx);
             }
-    
-            /** @fixme Deal with results in journal entry. */
+
+            impl_journal_copy_onset_values(impl_request,
+                ctx->model_object_type, ctx->mapped_object, NULL, xctx);
         }
 
         /* Always restore top for qualifier stack to entry value. */
