@@ -106,6 +106,15 @@ afw_adapter_get_object(
     if (afw_utf8_equal(object_type_id,
         AFW_OBJECT_S_OBJECT_TYPE_ID_JOURNAL_ENTRY))
     {
+        /*
+         * The journal read does not go through the adapter session, so the
+         * session's authorization check never ran. Check it here.
+         */
+        afw_authorization_check(true, NULL,
+            afw_value_create_unmanaged_string(impl_request.resource_id,
+                p, xctx),
+            afw_value_create_unmanaged_object(request, p, xctx),
+            afw_authorization_action_id_read, p, xctx);
         return afw_adapter_internal_journal_get_entry(session, object_id, journal_entry,
             xctx);
     }
