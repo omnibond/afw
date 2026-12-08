@@ -54,6 +54,9 @@ typedef struct afw_lmdb_adapter_s {
     afw_lmdb_metadata_t *metadata;
     apr_hash_t *dbi_handles;
     apr_thread_rwlock_t *dbLock;
+
+    /* tv-afwagg local patch 7: conf reuseReadTransaction, default false. */
+    bool reuseReadTransaction;
 } afw_lmdb_adapter_t;
 
 typedef struct afw_lmdb_journal_s {
@@ -89,6 +92,10 @@ typedef struct afw_lmdb_adapter_session_s {
     
     /* currently used, inner, transaction */
     MDB_txn *currTxn;
+
+    /* tv-afwagg local patch 7 (Option 1): implicit read transaction reuse. */
+    int implicitDepth;
+    bool implicitReadOnly;
     
     /* storage for transaction interface */
     afw_lmdb_transaction_t *transaction;
@@ -368,14 +375,24 @@ int afw_lmdb_internal_reader_list(
     xctx)      \
 do { \
     MDB_txn * this_txn = NULL; \
+    MDB_txn * this_prevTxn = NULL; \
     bool this_txnHandled = false; \
+    bool this_reused = false; \
+    bool this_implicit = false; \
     const afw_lmdb_adapter_t * this_adapter = adapter; \
     const afw_lmdb_adapter_session_t * this_session = session; \
     afw_xctx_t * this_xctx = xctx; \
     int this_rc; \
+    if (session) this_prevTxn = (session)->currTxn; \
     AFW_TRY { \
         if (session && session->transaction) { \
             ((afw_lmdb_adapter_session_t *)session)->currTxn = session->transaction->txn; \
+        } else if (adapter->reuseReadTransaction && \
+            session && session->implicitDepth > 0 && session->currTxn && \
+            (((flags) & MDB_RDONLY) || !session->implicitReadOnly)) { \
+            /* Nested call on this session: reuse the open implicit txn. */ \
+            this_reused = true; \
+            ((afw_lmdb_adapter_session_t *)session)->implicitDepth++; \
         } else { \
             if (exclusive) { \
                 apr_thread_rwlock_wrlock(adapter->dbLock); \
@@ -388,8 +405,15 @@ do { \
                 AFW_THROW_ERROR_RV_Z(general, lmdb, this_rc, \
                     "Unable to begin transaction.", this_xctx); \
             } \
-            if (session) \
+            if (session) { \
                 ((afw_lmdb_adapter_session_t *)session)->currTxn = this_txn; \
+                if (adapter->reuseReadTransaction && session->implicitDepth == 0) { \
+                    ((afw_lmdb_adapter_session_t *)session)->implicitDepth = 1; \
+                    ((afw_lmdb_adapter_session_t *)session)->implicitReadOnly = \
+                        (((flags) & MDB_RDONLY) != 0); \
+                    this_implicit = true; \
+                } \
+            } \
         } \
         do {
 
@@ -435,12 +459,21 @@ do { \
 #define AFW_LMDB_END_TRANSACTION() \
         } while (0); \
     } AFW_FINALLY { \
-        if (!(this_session && this_session->transaction)) { \
+        if (this_reused) { \
+            ((afw_lmdb_adapter_session_t *)this_session)->implicitDepth--; \
+        } else if (!(this_session && this_session->transaction)) { \
             if (this_txn && !this_txnHandled) { \
                 mdb_txn_abort(this_txn); \
                 this_txnHandled = true; \
             } \
             apr_thread_rwlock_unlock(this_adapter->dbLock); \
+            if (this_implicit) { \
+                ((afw_lmdb_adapter_session_t *)this_session)->implicitDepth = 0; \
+                ((afw_lmdb_adapter_session_t *)this_session)->implicitReadOnly = false; \
+            } \
+            if (this_session && this_adapter->reuseReadTransaction) { \
+                ((afw_lmdb_adapter_session_t *)this_session)->currTxn = this_prevTxn; \
+            } \
         } \
         AFW_ERROR_RETHROW; \
     } \

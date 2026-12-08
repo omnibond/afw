@@ -752,7 +752,7 @@ impl_resolve_parents(
 
     /* Allocate memory for parents. */
     count = afw_array_get_count(parent_paths->internal, xctx);
-    self->parents = parent = afw_pool_malloc(p,
+    self->parents = parent = afw_pool_calloc(p,
         (count + 1) *
         sizeof(afw_object_view_internal_object_self_t *),
         xctx);
@@ -763,7 +763,8 @@ impl_resolve_parents(
                 &iterator, xctx);
             if (!path) break;
 
-            *parent++ = impl_get_object_by_uri(path, self, xctx);
+            *parent = impl_get_object_by_uri(path, self, xctx);
+            parent++;
         }
         *parent = NULL;
     }

@@ -306,6 +306,17 @@ const afw_adapter_t * afw_lmdb_adapter_create_cede_p(
         self->limits = afw_lmdb_adapter_parse_limits(limits, xctx);
     }
 
+    /* reuseReadTransaction: let a nested read reuse this session's open
+       implicit read transaction. Default false keeps stock behavior. */
+    {
+        static const afw_utf8_t impl_s_reuseReadTransaction =
+            AFW_UTF8_LITERAL("reuseReadTransaction");
+        afw_boolean_t found = false;
+
+        self->reuseReadTransaction = afw_object_get_property_as_boolean(
+            properties, &impl_s_reuseReadTransaction, &found, p, xctx);
+    }
+
     /* Load metadata. */
     afw_lmdb_metadata_refresh(self, xctx);
 

@@ -28,6 +28,15 @@
             "label": "Limits",
             "required": true,
             "unique": false
+        },
+        "reuseReadTransaction": {
+            "allowQuery": true,
+            "dataType": "boolean",
+            "defaultValue": false,
+            "description": "If true, a read that starts while an implicit read transaction is open on the same adapter session reuses that transaction instead of failing with 'Unable to begin transaction'. This lets a composite read resolve a parent in the same LMDB adapter. If false or not specified, the adapter keeps the stock behavior.",
+            "label": "Reuse Read Transaction",
+            "required": false,
+            "unique": false
         }
     }
 }
